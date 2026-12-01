@@ -183,3 +183,16 @@ data class SmartRule(val sort: String = "added", val artist: String = "", val se
         }.getOrDefault(SmartRule())
     }
 }
+
+/** [tracks] narrowed to what a mix set to one app can play; [youtubeById] holds the YouTube tracks linked to its Spotify ones. */
+fun forSource(tracks: List<Track>, links: List<TrackLink>, source: Source, youtubeById: Map<String, Track> = emptyMap()): List<Track> {
+    val playable = links.filter { it.playable }.associateBy { it.youtubeTrackId }
+    return when (source) {
+        Source.AUTO -> tracks
+        Source.SPOTIFY -> tracks.filter { it.service == SPOTIFY || it.id in playable }
+        Source.YOUTUBE -> {
+            val viaSpotify = links.filter { it.playable }.associate { it.spotifyTrackId!! to it.youtubeTrackId }
+            tracks.mapNotNull { if (it.service == YOUTUBE) it else youtubeById[viaSpotify[it.id]] }.distinctBy { it.id }
+        }
+    }
+}

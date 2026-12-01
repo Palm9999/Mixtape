@@ -1,6 +1,7 @@
 package dev.mixtape
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -60,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -118,15 +120,23 @@ private fun Mixtape(app: MixtapeApp) {
     fun say(message: String) { scope.launch { snackbar.showSnackbar(message) } }
     fun report(e: Throwable) = say(e.message ?: e.toString())
 
+    val prefs = remember { app.getSharedPreferences("sync", Context.MODE_PRIVATE) }
+
     fun refresh() {
         if (refreshing) return
         scope.launch {
             refreshing = true
             try {
-                if (app.spotify.signedIn) runCatching { app.sync.spotify(app.spotify.token()) }
-                    .onSuccess { skipped -> if (skipped.isNotEmpty()) say("Spotify would not share the tracks of ${skipped.size} playlist(s): ${skipped.take(3).joinToString()}") }
-                    .onFailure(::report)
-                if (app.youtube.signedIn) runCatching { app.sync.youtube(app.youtube.token()) }.onFailure(::report)
+                // The two syncs touch different playlists; Room transactions keep each one's orphan cleanup from clipping the other's rows.
+                coroutineScope {
+                    launch {
+                        if (app.spotify.signedIn) runCatching { app.sync.spotify(app.spotify.token()) }
+                            .onSuccess { skipped -> if (skipped.isNotEmpty()) say("Spotify would not share the tracks of ${skipped.size} playlist(s): ${skipped.take(3).joinToString()}") }
+                            .onFailure(::report)
+                    }
+                    launch { if (app.youtube.signedIn) runCatching { app.sync.youtube(app.youtube.token()) }.onFailure(::report) }
+                }
+                prefs.edit().putLong("synced_at", System.currentTimeMillis()).apply()
                 authVersion++
                 app.matchInBackground()
             } finally {
@@ -223,8 +233,12 @@ private fun Mixtape(app: MixtapeApp) {
 
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
-    LaunchedEffect(Unit) { refresh() }
+    // Sync on open only when signed in and the last sync is over 6 hours old.
+    LaunchedEffect(Unit) {
+        if ((app.spotify.signedIn || app.youtube.signedIn) && System.currentTimeMillis() - prefs.getLong("synced_at", 0) > 6 * 3_600_000L) refresh()
+    }
     LaunchedEffect(ps.error) { ps.error?.let { say(it); player.clearError() } }
+    LaunchedEffect(ps.notice) { ps.notice?.let { say(it); player.clearNotice() } }
     LaunchedEffect(ps.active) {
         if (ps.active && Build.VERSION.SDK_INT >= 33 &&
             app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -296,7 +310,7 @@ private fun Mixtape(app: MixtapeApp) {
                 onRestore = { backupOpener.launch(arrayOf("application/json", "text/*", "application/octet-stream")) },
             )
             route == "review" -> ReviewScreen(modifier, app, ::report)
-            route == "now" -> NowPlayingScreen(modifier, ps, player)
+            route == "now" -> NowPlayingScreen(modifier, ps, player, app, links, ::report)
             route == "stats" -> StatsScreen(modifier, dao)
             route == "cleanup" -> CleanupScreen(modifier, app, links, ::report)
             route.startsWith("playlist/") -> PlaylistScreen(

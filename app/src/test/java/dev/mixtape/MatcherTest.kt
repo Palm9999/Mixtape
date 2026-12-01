@@ -119,4 +119,20 @@ class MatcherTest {
         // Removing the current track leaves the index on the one after it.
         assertEquals(listOf("a", "b", "d") to 2, queueRemove(q, 2, 2))
     }
+
+    @Test fun forSourceNarrowsTracksToOneApp() {
+        val s1 = sp("1", "A", "x", 1); val s2 = sp("2", "B", "x", 1)
+        val y1 = yt("1", "A", "x", 1); val y2 = yt("2", "B", "x", 1); val y3 = yt("3", "C", "x", 1)
+        val tracks = listOf(s1, y1, y2, s2, y3)
+        // y1 linked to s1 (auto), y2 only pending, y3 has no match; s2 has a YouTube twin y9 that is not in the list.
+        val y9 = yt("9", "B", "x", 1)
+        val links = listOf(
+            TrackLink(y1.id, s1.id, 0.9, TrackLink.AUTO), TrackLink(y2.id, s2.id, 0.7, TrackLink.PENDING),
+            TrackLink(y3.id, null, 0.0, TrackLink.NONE), TrackLink(y9.id, s2.id, 0.95, TrackLink.AUTO),
+        )
+        assertEquals(tracks, forSource(tracks, links, Source.AUTO))
+        assertEquals(listOf(s1, y1, s2), forSource(tracks, links, Source.SPOTIFY))
+        // s1 maps to y1, which is already listed, so it is not repeated; s2 maps to y9.
+        assertEquals(listOf(y1, y2, y9, y3), forSource(tracks, links, Source.YOUTUBE, mapOf(y1.id to y1, y9.id to y9)))
+    }
 }
