@@ -115,7 +115,7 @@ object BackupJson {
                 .put("score", l.score).put("source", l.source)
         }))
         .put("mixes", JSONArray(b.mixes.map { (m, items) ->
-            JSONObject().put("name", m.name).put("created_at", m.createdAt).put("updated_at", m.updatedAt).put("rules", m.rules)
+            JSONObject().put("name", m.name).put("created_at", m.createdAt).put("updated_at", m.updatedAt).put("rules", m.rules).put("play_from", m.playFrom)
                 .put("items", JSONArray(items.map { JSONObject().put("track_id", it.trackId).put("source", it.source) }))
         }))
 
@@ -139,7 +139,8 @@ object BackupJson {
             val name = m.str("name") ?: return@mapNotNull null
             val items = m.optJSONArray("items").objects().filter { it.str("track_id") in known }
                 .mapIndexed { i, it -> MixItem(0, i, it.getString("track_id"), it.str("source")) }
-            Mix(name = name, createdAt = m.optLong("created_at"), updatedAt = m.optLong("updated_at"), rules = m.str("rules")) to items
+            Mix(name = name, createdAt = m.optLong("created_at"), updatedAt = m.optLong("updated_at"), rules = m.str("rules"),
+                playFrom = m.str("play_from")?.takeIf { it == SPOTIFY || it == YOUTUBE }) to items
         }
         return Backup(tracks, links, mixes)
     }
