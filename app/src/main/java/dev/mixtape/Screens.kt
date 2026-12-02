@@ -39,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -158,6 +159,7 @@ fun ConnectScreen(
     LifecycleResumeEffect(Unit) { resumed++; onPauseOrDispose {} }
     val listening = resumed.let { player.hasNotificationAccess() }
     val overlay = resumed.let { Settings.canDrawOverlays(context) }
+    val ps by player.state.collectAsState()
 
     LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { StatusCard("Spotify", if (spotifyIn) "Connected" else "Not connected", SpotifyGreen, spotifyIn, if (spotifyIn) "Sign out" else "Sign in", onSpotify) }
@@ -175,6 +177,9 @@ fun ConnectScreen(
                 null, overlay, if (overlay) "Granted" else "Grant",
             ) { context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))) }
         }
+        item { SectionHeader("Playback") }
+        item { SwitchRow("Play likely matches from Spotify", "Uses matches still waiting for review", ps.likely, player::setLikely) }
+        item { SwitchRow("Fewer app switches when shuffling", "Plays a few tracks from one app before moving to the other", ps.group, player::setGroup) }
         item { SectionHeader("Mixes live only on this phone") }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -183,6 +188,14 @@ fun ConnectScreen(
             }
         }
     }
+}
+
+@Composable
+private fun SwitchRow(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    ListItem(
+        headlineContent = { Text(title) }, supportingContent = { Text(subtitle) },
+        trailingContent = { Switch(checked, onChange) }, modifier = Modifier.clickable { onChange(!checked) },
+    )
 }
 
 @Composable
@@ -237,7 +250,14 @@ fun LibraryScreen(
         }
     }
     val more = if (filter == YOUTUBE) emptyList() else catalog.filter { c -> hits.none { it.id == c.id } }
+    val ps by player.state.collectAsState()
     Column(modifier) {
+        // Mixtape was killed or the queue stopped: one tap picks up where it left off.
+        if (ps.queue.isNotEmpty() && !ps.active) ps.current?.let { t ->
+            Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).clickable { player.toggle() }) {
+                ListItem(headlineContent = { Text("Resume") }, supportingContent = { Text("${t.title} · ${t.artist}", maxLines = 1, overflow = TextOverflow.Ellipsis) })
+            }
+        }
         OutlinedTextField(
             query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             placeholder = { Text("Search tracks on both services") }, singleLine = true,
@@ -375,7 +395,7 @@ fun PlaylistScreen(
     var rematch by remember { mutableStateOf<Track?>(null) }
     Column(modifier) {
         Text(playlist?.name ?: "", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.headlineSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        PlayButtons(tracks.isNotEmpty(), { app.player.play(tracks) }, { app.player.play(tracks.shuffled()) }) {
+        PlayButtons(tracks.isNotEmpty(), { app.player.play(tracks) }, { app.player.shuffle(tracks) }) {
             TextButton({ onAdd(tracks, playlistId) }, enabled = tracks.isNotEmpty()) { Text("Add all to mix") }
         }
         LazyColumn(Modifier.fillMaxSize()) {
@@ -450,6 +470,14 @@ fun MixScreen(
         value = rule?.pick(dao.trackFacts(), links.filter { it.playable }.associate { it.youtubeTrackId to it.spotifyTrackId!! }) ?: emptyList()
     }
     LaunchedEffect(saved, picked, rule != null) { tracks = if (rule != null) picked else saved }
+    val source = when (mix?.playFrom) { SPOTIFY -> Source.SPOTIFY; YOUTUBE -> Source.YOUTUBE; else -> Source.AUTO }
+    // The YouTube tracks linked to this mix's Spotify ones, so "YouTube only" can swap them in.
+    val ytById by produceState(emptyMap<String, Track>(), source, tracks, links) {
+        val spotifyIds = tracks.filter { it.service == SPOTIFY }.map { it.id }.toSet()
+        value = if (source != Source.YOUTUBE) emptyMap() else
+            dao.tracksByIds(links.filter { it.playable && it.spotifyTrackId in spotifyIds }.map { it.youtubeTrackId }).associateBy { it.id }
+    }
+    val playable = remember(tracks, links, source, ytById) { forSource(tracks, links, source, ytById) }
     var editing by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
@@ -469,7 +497,7 @@ fun MixScreen(
     }
     Column(modifier) {
         Text(mix?.name ?: "", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.headlineSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        PlayButtons(tracks.isNotEmpty(), { app.player.play(tracks) }, { app.player.play(tracks.shuffled()) }) {
+        PlayButtons(tracks.isNotEmpty(), { app.player.play(playable, 0, source) }, { app.player.shuffle(playable, source) }) {
             Box {
                 IconButton({ menu = true }) { Icon(Glyphs.More, "More") }
                 DropdownMenu(menu, { menu = false }) {
@@ -481,6 +509,9 @@ fun MixScreen(
                         })
                         DropdownMenuItem({ Text("Shuffle order") }, { menu = false; change { it.shuffled() } })
                     }
+                    for ((label, value) in listOf("Auto" to null, "Spotify only" to SPOTIFY, "YouTube only" to YOUTUBE)) {
+                        DropdownMenuItem({ Text("Play from: $label" + if (mix?.playFrom == value) " ✓" else "") }, { menu = false; scope.launch { dao.setMixPlayFrom(mixId, value) } })
+                    }
                     DropdownMenuItem({ Text("Export to Spotify") }, { menu = false; onExport(SPOTIFY, mix?.name ?: "Mixtape", tracks) }, enabled = tracks.isNotEmpty())
                     DropdownMenuItem({ Text("Export to YouTube Music") }, { menu = false; onExport(YOUTUBE, mix?.name ?: "Mixtape", tracks) }, enabled = tracks.isNotEmpty())
                     DropdownMenuItem({ Text("Rename") }, { menu = false; renaming = true })
@@ -489,6 +520,7 @@ fun MixScreen(
             }
         }
         if (rule != null) Text("Smart mix · ${rule.summary()}", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelMedium)
+        if (source != Source.AUTO) Text("Plays from ${if (source == Source.SPOTIFY) "Spotify" else "YouTube"} only", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelMedium)
         if (tracks.isEmpty()) Text(
             if (rule != null) "No tracks fit these rules yet." else
                 "Empty. Open a playlist and use \"Add all to mix\", or a track's menu, to fill it. Duplicates are skipped.",
@@ -497,7 +529,7 @@ fun MixScreen(
         LazyColumn(Modifier.fillMaxSize(), state = listState) {
             itemsIndexed(tracks, key = { _, t -> t.id }) { i, t ->
                 ReorderableItem(reorder, key = t.id) {
-                    TrackRow(t, linkById[t.id], Modifier.clickable { app.player.play(tracks, i) }) {
+                    TrackRow(t, linkById[t.id], Modifier.clickable { app.player.play(playable, playable.indexOfFirst { it.id == t.id }.coerceAtLeast(0), source) }) {
                         if (rule == null) {
                             IconButton({ change { items -> items.filter { it.trackId != t.id } } }) { Icon(Glyphs.Close, "Remove") }
                             IconButton({}, Modifier.draggableHandle(onDragStopped = ::saveOrder)) { Icon(Glyphs.Drag, "Drag to reorder") }
@@ -621,13 +653,21 @@ fun CleanupScreen(modifier: Modifier, app: MixtapeApp, links: List<TrackLink>, r
 // --- Now Playing ---
 
 @Composable
-fun NowPlayingScreen(modifier: Modifier, ps: PlayerState, player: Player) {
+fun NowPlayingScreen(modifier: Modifier, ps: PlayerState, player: Player, app: MixtapeApp, links: List<TrackLink>, report: (Throwable) -> Unit) {
     val track = ps.current
     if (track == null) {
         Text("Nothing is playing.", modifier.padding(16.dp))
         return
     }
     val position by rememberPosition(ps)
+    val linkById = remember(links) { links.associateBy { it.youtubeTrackId } }
+    // "Wrong song?": the link as it was when the picker opened; if it differs afterwards, replay with the new match.
+    var fixing by remember { mutableStateOf(false) }
+    // Keyed to the track, so a cancelled picker can never restart the track after it.
+    var watching by remember(track.id) { mutableStateOf<TrackLink?>(null) }
+    LaunchedEffect(links, watching) {
+        if (watching != null && linkById[track.id] != watching) { watching = null; player.jumpTo(ps.index) }
+    }
     // While the thumb is dragged, show the finger's position, not the player's.
     var scrub by remember { mutableStateOf<Float?>(null) }
     // The queue starts after the player and the header, so list positions are queue positions plus 2.
@@ -648,6 +688,15 @@ fun NowPlayingScreen(modifier: Modifier, ps: PlayerState, player: Player) {
                         "Playing in ${serviceName(it)}", style = MaterialTheme.typography.labelMedium,
                         color = if (it == SPOTIFY) SpotifyGreen else YouTubeRed,
                     )
+                }
+                val next = ps.queue.getOrNull(ps.index + 1)
+                if (next != null && ps.via != null) {
+                    val nextVia = route(next, linkById[next.id], ps.source, ps.likely)
+                    if (nextVia != ps.via) Text("Next: switches to ${serviceName(nextVia)}", style = MaterialTheme.typography.labelMedium)
+                }
+                val link = linkById[track.id]
+                if (track.service == YOUTUBE && link?.spotifyTrackId != null && ps.via == SPOTIFY) {
+                    TextButton({ watching = link; fixing = true }) { Text("Wrong song?") }
                 }
                 Slider(
                     value = scrub ?: position.toFloat(),
@@ -710,12 +759,14 @@ fun NowPlayingScreen(modifier: Modifier, ps: PlayerState, player: Player) {
         itemsIndexed(ps.queue, key = { i, _ -> keys[i] }) { i, t ->
             ReorderableItem(reorder, key = keys[i]) {
                 TrackRow(t, null, Modifier.clickable { player.jumpTo(i) }, highlighted = i == ps.index) {
+                    ServiceBadge(route(t, linkById[t.id], ps.source, ps.likely))
                     IconButton({ player.removeAt(i) }) { Icon(Glyphs.Close, "Remove from queue") }
                     IconButton({}, Modifier.draggableHandle()) { Icon(Glyphs.Drag, "Drag to reorder") }
                 }
             }
         }
     }
+    if (fixing) MatchPicker(app, track, { fixing = false }, report)
 }
 
 // --- Match review ---

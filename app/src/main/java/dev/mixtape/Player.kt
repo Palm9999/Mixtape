@@ -17,9 +17,11 @@ import com.spotify.android.appremote.api.error.CouldNotFindSpotifyApp
 import com.spotify.android.appremote.api.error.NotLoggedInException
 import com.spotify.android.appremote.api.error.UserNotAuthorizedException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +32,7 @@ import org.json.JSONArray
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
+import kotlin.random.Random
 import com.spotify.protocol.types.PlayerState as SpotifyState
 
 const val YT_MUSIC = "com.google.android.apps.youtube.music"
@@ -51,6 +54,14 @@ data class PlayerState(
     val repeat: Repeat = Repeat.OFF,
     /** SystemClock.elapsedRealtime() at which the sleep timer stops playback; null when it is off. */
     val sleepAt: Long? = null,
+    /** Which app the queue was started for; see [Source]. */
+    val source: Source = Source.AUTO,
+    /** Also play pending (review-band) links from Spotify. */
+    val likely: Boolean = false,
+    /** Shuffle in runs per app, so playback switches apps less often. */
+    val group: Boolean = true,
+    /** The last track skipped because it could not play, and why. Stays until [Player.clearNotice]. */
+    val notice: String? = null,
 ) {
     val current: Track? get() = queue.getOrNull(index)
     fun positionNow(): Long =
@@ -58,6 +69,33 @@ data class PlayerState(
 }
 
 enum class Repeat { OFF, ALL, ONE }
+
+/** [AUTO] plays linked YouTube tracks from Spotify; [SPOTIFY] does too but never falls back to YouTube Music; [YOUTUBE] ignores links. */
+enum class Source { AUTO, SPOTIFY, YOUTUBE }
+
+/** Which app plays [track]: [SPOTIFY] or [YOUTUBE]. With [likely], a pending link counts as playable. */
+fun route(track: Track, link: TrackLink?, source: Source, likely: Boolean): String = when {
+    track.service == SPOTIFY -> SPOTIFY
+    source != Source.YOUTUBE && link?.spotifyTrackId != null &&
+        (link.playable || (likely && link.source == TrackLink.PENDING)) -> SPOTIFY
+    else -> YOUTUBE
+}
+
+/**
+ * [items] shuffled so the app changes less often: each service's items in random order, dealt in turns of up to
+ * [run] per service, starting with a random one. When one side runs out, the rest of the other fills the tail.
+ */
+fun <T> fewerSwitches(items: List<T>, via: (T) -> String, run: Int = 4, random: Random = Random.Default): List<T> {
+    require(run > 0)
+    val sides = ArrayDeque(items.groupBy(via).values.map { ArrayDeque(it.shuffled(random)) }.shuffled(random))
+    val out = ArrayList<T>(items.size)
+    while (sides.isNotEmpty()) {
+        val side = sides.removeFirst()
+        repeat(minOf(run, side.size)) { out += side.removeFirst() }
+        if (side.isNotEmpty()) sides.addLast(side)
+    }
+    return out
+}
 
 /**
  * The queue position to play after [index], or null to stop. [natural] is a track ending by itself;
@@ -109,9 +147,17 @@ class Player(private val context: Context, private val dao: LibraryDao) {
     private var job: Job? = null
     private var userPaused = false
     private var sleepJob: Job? = null
+    /** Per-track failures in a row; three stop playback. */
+    private var skips = 0
+    /** Track links by YouTube track ID, kept current from the database. */
+    private var links: Map<String, TrackLink> = emptyMap()
 
     private var remote: SpotifyAppRemote? = null
+    /** The App Remote connect in flight, shared so two callers never both call SpotifyAppRemote.connect. */
+    private var connecting: Deferred<SpotifyAppRemote>? = null
     private var spotifyUri: String? = null
+    /** What Spotify was asked to play before [spotifyUri]; never adopted as ours. */
+    private var spotifyBefore: String? = null
     private var spotifyStarted = false
 
     private var yt: MediaController? = null
@@ -124,16 +170,38 @@ class Player(private val context: Context, private val dao: LibraryDao) {
     }
 
     init {
-        _state.update { it.copy(repeat = runCatching { Repeat.valueOf(prefs.getString("repeat", null) ?: "OFF") }.getOrDefault(Repeat.OFF)) }
+        _state.update {
+            it.copy(repeat = runCatching { Repeat.valueOf(prefs.getString("repeat", null) ?: "OFF") }.getOrDefault(Repeat.OFF),
+                likely = prefs.getBoolean("likely", false), group = prefs.getBoolean("group", true))
+        }
+        scope.launch { dao.links().collect { l -> links = l.associateBy { it.youtubeTrackId } } }
         scope.launch { restore() }
     }
 
     // --- commands ---
 
-    fun play(tracks: List<Track>, index: Int = 0) {
+    fun play(tracks: List<Track>, index: Int = 0, source: Source = Source.AUTO) {
         if (tracks.isEmpty()) return
-        _state.update { it.copy(queue = tracks) }
+        _state.update { it.copy(queue = tracks, source = source) }
+        // Connect now, so a later switch from YouTube Music to Spotify does not wait for it.
+        if (tracks.any { via(it) == SPOTIFY }) scope.launch { runCatching { connectSpotify() } }
         start(index)
+    }
+
+    /** Plays [tracks] in random order. */
+    fun shuffle(tracks: List<Track>, source: Source = Source.AUTO) = play(shuffled(tracks, source), 0, source)
+
+    /** Which app plays [track] in the current queue: [SPOTIFY] or [YOUTUBE]. */
+    fun via(track: Track): String = _state.value.let { route(track, links[track.id], it.source, it.likely) }
+
+    fun setLikely(on: Boolean) {
+        _state.update { it.copy(likely = on) }
+        prefs.edit().putBoolean("likely", on).apply()
+    }
+
+    fun setGroup(on: Boolean) {
+        _state.update { it.copy(group = on) }
+        prefs.edit().putBoolean("group", on).apply()
     }
 
     fun toggle() {
@@ -198,8 +266,14 @@ class Player(private val context: Context, private val dao: LibraryDao) {
 
     /** Shuffles what comes after the current track. */
     fun shuffleUpcoming() {
-        _state.update { it.copy(queue = it.queue.take(it.index + 1) + it.queue.drop(it.index + 1).shuffled()) }
+        _state.update { it.copy(queue = it.queue.take(it.index + 1) + shuffled(it.queue.drop(it.index + 1), it.source)) }
         save()
+    }
+
+    /** [tracks] in random order; with [PlayerState.group], in runs per app as [source] would route them. */
+    private fun shuffled(tracks: List<Track>, source: Source): List<Track> {
+        val s = _state.value
+        return if (s.group) fewerSwitches(tracks, { route(it, links[it.id], source, s.likely) }) else tracks.shuffled()
     }
 
     /** Stops playback after [minutes]; null turns the timer off. */
@@ -243,6 +317,8 @@ class Player(private val context: Context, private val dao: LibraryDao) {
 
     fun clearError() = _state.update { it.copy(error = null) }
 
+    fun clearNotice() = _state.update { it.copy(notice = null) }
+
     // --- engine ---
 
     private fun started() = when (_state.value.via) {
@@ -271,6 +347,9 @@ class Player(private val context: Context, private val dao: LibraryDao) {
         if (started() && _state.value.positionNow() > 30_000) logPlay()
         val g = ++gen
         val track = queue[index]
+        val link = links[track.id]
+        val source = _state.value.source
+        val via = route(track, link, source, _state.value.likely)
         userPaused = false
         spotifyStarted = false
         ytStarted = false
@@ -283,18 +362,19 @@ class Player(private val context: Context, private val dao: LibraryDao) {
         job?.cancel()
         job = scope.launch {
             try {
-                val link = if (track.service == YOUTUBE) dao.link(track.id)?.takeIf { it.playable } else null
+                val uri = if (track.service == SPOTIFY) track.remoteId else link?.spotifyTrackId?.removePrefix("$SPOTIFY:")
                 when {
-                    track.service == SPOTIFY -> playSpotify("spotify:track:${track.remoteId}", g)
+                    via == YOUTUBE -> playYouTube(track, g)
+                    // A Spotify track, or a linked one in a Spotify-only queue: if Spotify can't play it, it is skipped.
+                    track.service == SPOTIFY || source == Source.SPOTIFY -> playSpotify("spotify:track:$uri", g)
                     // A linked YouTube track plays from Spotify; if Spotify can't, it still has its YouTube audio.
-                    link != null -> try {
-                        playSpotify("spotify:track:${link.spotifyTrackId!!.removePrefix("$SPOTIFY:")}", g, fallback = track)
+                    else -> try {
+                        playSpotify("spotify:track:$uri", g, fallback = track)
                     } catch (e: IllegalStateException) {
                         // CancellationException is an IllegalStateException: a cancelled start must not open YouTube Music.
                         if (e is kotlinx.coroutines.CancellationException) throw e
                         playYouTube(track, g)
                     }
-                    else -> playYouTube(track, g)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -332,6 +412,14 @@ class Player(private val context: Context, private val dao: LibraryDao) {
         _state.update { it.frozen().copy(playing = false, loading = false, error = message) }
     }
 
+    /** The current track cannot play: note why and move on, or stop with [reason] after three in a row. */
+    private fun skip(g: Int, reason: String) {
+        if (g != gen) return
+        if (++skips >= 3) { skips = 0; return fail(g, reason) }
+        _state.update { it.copy(notice = "Skipped \"${it.current?.title}\": $reason") }
+        advance(natural = false)
+    }
+
     private fun PlayerState.frozen() = copy(positionMs = positionNow(), positionAt = SystemClock.elapsedRealtime())
 
     private fun pauseActive() {
@@ -352,6 +440,12 @@ class Player(private val context: Context, private val dao: LibraryDao) {
 
     private suspend fun connectSpotify(): SpotifyAppRemote {
         remote?.takeIf { it.isConnected }?.let { return it }
+        // ponytail: a connect that never answers also holds up later callers; add withTimeout if that is seen.
+        val d = connecting?.takeIf { it.isActive } ?: scope.async { connect() }.also { connecting = it }
+        return d.await()
+    }
+
+    private suspend fun connect(): SpotifyAppRemote {
         val params = ConnectionParams.Builder(BuildConfig.SPOTIFY_CLIENT_ID).setRedirectUri(SpotifyAuth.REDIRECT).showAuthView(true).build()
         return suspendCancellableCoroutine { cont ->
             SpotifyAppRemote.connect(context, params, object : Connector.ConnectionListener {
@@ -381,11 +475,12 @@ class Player(private val context: Context, private val dao: LibraryDao) {
         yt?.takeIf { it.playbackState?.state == PlaybackState.STATE_PLAYING }?.transportControls?.pause()
         val r = connectSpotify()
         if (g != gen) return
+        spotifyBefore = spotifyUri
         spotifyUri = uri
         _state.update { it.copy(via = SPOTIFY) }
         r.playerApi.play(uri).setErrorCallback { e ->
             if (g != gen) return@setErrorCallback
-            if (fallback == null) return@setErrorCallback fail(g, "Spotify could not play this track: ${e.message}")
+            if (fallback == null) return@setErrorCallback skip(g, "Spotify could not play this track: ${e.message}")
             job = scope.launch {
                 try {
                     playYouTube(fallback, g)
@@ -411,6 +506,12 @@ class Player(private val context: Context, private val dao: LibraryDao) {
     private fun onSpotify(s: SpotifyState) {
         if (_state.value.via != SPOTIFY || !_state.value.active) return
         val track = s.track ?: return
+        val want = _state.value.current
+        // Spotify may swap in another copy of ours (relinking): a new track playing with our name is ours.
+        // Length alone is not enough: whatever the user had playing could be within seconds of ours.
+        if (!spotifyStarted && !s.isPaused && want != null && track.uri != spotifyUri && track.uri != spotifyBefore &&
+            track.name != null && Matcher.norm(track.name) == Matcher.norm(want.title)
+        ) spotifyUri = track.uri
         if (track.uri != spotifyUri) {
             // Before ours starts this is the previous track winding down; afterwards it means ours is over.
             if (spotifyStarted) ended(gen)
@@ -418,6 +519,7 @@ class Player(private val context: Context, private val dao: LibraryDao) {
         }
         if (!s.isPaused) { spotifyStarted = true; userPaused = false }
         if (!spotifyStarted) return
+        skips = 0
         _state.update {
             it.copy(playing = !s.isPaused, loading = false, positionMs = s.playbackPosition,
                 positionAt = SystemClock.elapsedRealtime(), durationMs = track.duration.takeIf { d -> d > 0 } ?: it.durationMs)
@@ -444,20 +546,27 @@ class Player(private val context: Context, private val dao: LibraryDao) {
         val returnToMixtape = uiVisible
         _state.update { it.copy(via = YOUTUBE) }
         ytSignature = null
-        val open = Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/watch?v=${track.remoteId}"))
-            .setPackage(YT_MUSIC).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val url = Uri.parse("https://music.youtube.com/watch?v=${track.remoteId}")
+        // YouTube Music already running and taking links through its session: switch there without taking the screen.
+        val session = findYouTube()?.takeIf {
+            prefs.getBoolean("yt_bg", true) && ((it.playbackState?.actions ?: 0L) and PlaybackState.ACTION_PLAY_FROM_URI) != 0L
+        }
+        if (session != null) {
+            attachYouTube(session)
+            session.transportControls.playFromUri(url, null)
+            awaitYouTube(g, 3_000)
+            if (g != gen) return
+            // ponytail: one miss turns this off for good (a slow network counts); clear yt_bg to try again.
+            prefs.edit().putBoolean("yt_bg", ytStarted).apply()
+            if (ytStarted) return
+        }
+        val open = Intent(Intent.ACTION_VIEW, url).setPackage(YT_MUSIC).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         try {
             context.startActivity(open)
         } catch (_: android.content.ActivityNotFoundException) {
             error("The YouTube Music app is not installed")
         }
-        // Wait for YouTube Music's session to show our track playing.
-        val deadline = SystemClock.elapsedRealtime() + 15_000
-        while (g == gen && !ytStarted && SystemClock.elapsedRealtime() < deadline) {
-            attachYouTube()
-            onYouTube()
-            delay(400)
-        }
+        awaitYouTube(g, 15_000)
         if (g != gen) return
         if (!ytStarted) {
             // Title and duration did not match what the Data API gave us; if something is playing, take it as ours.
@@ -467,10 +576,8 @@ class Player(private val context: Context, private val dao: LibraryDao) {
                 ytSignature = signature(c.metadata)
                 onYouTube()
             } else {
-                error(
-                    if (uiVisible || Settings.canDrawOverlays(context)) "YouTube Music did not start playing"
-                    else "Android blocked opening YouTube Music from the background; allow \"Display over other apps\" on the Accounts screen"
-                )
+                if (uiVisible || Settings.canDrawOverlays(context)) return skip(g, "YouTube Music did not start playing")
+                error("Android blocked opening YouTube Music from the background; allow \"Display over other apps\" on the Accounts screen")
             }
         }
         if (returnToMixtape && Settings.canDrawOverlays(context)) {
@@ -478,8 +585,17 @@ class Player(private val context: Context, private val dao: LibraryDao) {
         }
     }
 
-    private fun attachYouTube() {
-        val found = findYouTube()
+    /** Waits up to [ms] for YouTube Music's session to show our track playing. */
+    private suspend fun awaitYouTube(g: Int, ms: Long) {
+        val deadline = SystemClock.elapsedRealtime() + ms
+        while (g == gen && !ytStarted && SystemClock.elapsedRealtime() < deadline) {
+            attachYouTube()
+            onYouTube()
+            delay(150)
+        }
+    }
+
+    private fun attachYouTube(found: MediaController? = findYouTube()) {
         if (found?.sessionToken == yt?.sessionToken) return
         yt?.unregisterCallback(ytCallback)
         yt = found
@@ -513,6 +629,7 @@ class Player(private val context: Context, private val dao: LibraryDao) {
             if (!isOurs(metadata, track)) return ended(gen)
             ytSignature = signature(metadata)
         }
+        skips = 0
         if (playing) userPaused = false
         val duration = ytSignature?.second?.takeIf { it > 0 } ?: s.durationMs
         val position = playback.position +
@@ -529,7 +646,8 @@ class Player(private val context: Context, private val dao: LibraryDao) {
 
     private fun save() {
         val s = _state.value
-        prefs.edit().putString("ids", JSONArray(s.queue.map { it.id }).toString()).putInt("index", s.index).apply()
+        prefs.edit().putString("ids", JSONArray(s.queue.map { it.id }).toString()).putInt("index", s.index)
+            .putString("source", s.source.name).apply()
     }
 
     private suspend fun restore() {
@@ -541,7 +659,8 @@ class Player(private val context: Context, private val dao: LibraryDao) {
         // Only if nothing started while we were loading.
         if (queue.isNotEmpty() && _state.value.queue.isEmpty()) {
             val index = prefs.getInt("index", 0).coerceIn(0, queue.size - 1)
-            _state.update { it.copy(queue = queue, index = index, durationMs = queue[index].durationMs) }
+            val source = runCatching { Source.valueOf(prefs.getString("source", null) ?: "AUTO") }.getOrDefault(Source.AUTO)
+            _state.update { it.copy(queue = queue, index = index, durationMs = queue[index].durationMs, source = source) }
         }
     }
 }

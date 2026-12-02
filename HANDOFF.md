@@ -38,6 +38,14 @@ Added 2026-11-16 at the user's request, also untried on the phone:
 - **Queue editing**: drag and remove on Now Playing. `queueMove` / `queueRemove` in `Player.kt` are the pure rules (tested). List positions there are queue positions plus 2.
 - **Catalog search**: Library search adds "More on Spotify" (10 results, the Development Mode cap; 600 ms after typing stops). Results are upserted into `track` so they can be queued, logged or put in a mix; the next sync clears unused ones. Spotify only: a YouTube search costs 100 quota units. In particular the v2 to v3 migration has only been checked against the exported schema and by running its SQL on a v2-shaped SQLite file, not on a device.
 
+Added 2026-12-01 (10 improvements, one PR), untried on the phone:
+
+- **Routing**: `route()` in `Player.kt` is the one rule for which app plays a track (tested). A queue carries a `Source` (auto / Spotify only / YouTube only); a mix stores it in `mix.play_from` (schema v4, `MIGRATION_3_4`), and `forSource()` in `Matcher.kt` narrows or swaps its tracks (tested).
+- **Settings** (Accounts screen, "Playback"): play pending matches from Spotify (`likely`), shuffle in runs per app (`group`, on by default; `fewerSwitches()`, tested).
+- **Faster switches**: App Remote connects when a queue starts; YouTube Music is first asked through its media session (`playFromUri`) and opened on screen only if that fails within 3 s (`yt_bg` pref turns the attempt off after one miss: unverified that YouTube Music accepts it). Relinked Spotify copies are adopted by name at once.
+- **Skips**: a track that cannot play is skipped with a snackbar (`PlayerState.notice`); three in a row stop playback. Setup errors still stop at once.
+- **UI**: per-row app badge and "Next: switches to ..." on Now Playing; "Wrong song?" opens the match picker and replays; Resume card on Library; sync on open only when the last one is over 6 h old, Spotify and YouTube in parallel.
+
 Backup (step 1): Accounts screen, "Back up mixes" / "Restore", through the system file picker. The file (`BackupJson` in `Mappers.kt`, version 1) holds mixes, their items, the tracks they use, and `manual`/`reviewed` links. `LibraryDao.restore` only adds: a mix with the same name and creation time is skipped, existing track rows and the user's own link decisions are kept. 
 
 Other candidates, not requested: tune the matching thresholds (0.85 / 0.6 in `Matcher.kt`) on the real library; replace the hand-written mapper fixtures with recorded API responses; move to AGP 9.1 / compileSdk 37 to unpin AndroidX.
@@ -48,7 +56,7 @@ The Spotify client ID is in `gradle.properties`. Debug keystore SHA-1 (registere
 
 ## Where things live (`app/src/main/java/dev/mixtape/`)
 
-- `Db.kt`: Room schema v3: `playlist`, `track`, `playlist_track`, `track_link`, `mix`, `mix_item`, `play_event`, the DAO, and `MIGRATION_2_3`. Schemas are exported to `app/schemas`. IDs are `"<service>:<remote_id>"`.
+- `Db.kt`: Room schema v4: `playlist`, `track`, `playlist_track`, `track_link`, `mix`, `mix_item`, `play_event`, the DAO, and `MIGRATION_2_3`. Schemas are exported to `app/schemas`. IDs are `"<service>:<remote_id>"`.
 - `Mappers.kt`: JSON to rows for both APIs (pure, tested).
 - `Matcher.kt`: title cleanup, scoring, mix dedupe and interleave (pure, tested in `MatcherTest`).
 - `Sync.kt`: paged read-only sync of both libraries, Spotify search, the matching backlog.

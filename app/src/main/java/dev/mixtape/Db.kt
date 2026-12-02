@@ -100,6 +100,8 @@ data class Mix(
     @ColumnInfo(name = "updated_at") val updatedAt: Long,
     /** A smart mix: [SmartRule] as JSON, evaluated when the mix is opened. Null for an ordinary mix. */
     val rules: String? = null,
+    /** Which app plays the mix: null = either, or [SPOTIFY] / [YOUTUBE] only (see `forSource`). */
+    @ColumnInfo(name = "play_from") val playFrom: String? = null,
 )
 
 @Entity(tableName = "mix_item", primaryKeys = ["mix_id", "position"], indices = [Index("track_id")])
@@ -210,6 +212,9 @@ interface LibraryDao {
 
     @Query("UPDATE mix SET rules = :rules, updated_at = :now WHERE id = :id")
     suspend fun setMixRules(id: Long, rules: String, now: Long = System.currentTimeMillis())
+
+    @Query("UPDATE mix SET play_from = :playFrom WHERE id = :id")
+    suspend fun setMixPlayFrom(id: Long, playFrom: String?)
 
     @Query("UPDATE mix SET updated_at = :now WHERE id = :id")
     suspend fun touchMix(id: Long, now: Long = System.currentTimeMillis())
@@ -360,12 +365,17 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
     }
 }
 
+/** v4: a mix can be pinned to one app. */
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) = db.execSQL("ALTER TABLE `mix` ADD COLUMN `play_from` TEXT")
+}
+
 // Schema v2 adds track_link, mix and mix_item. v1 held only re-syncable data, so it is dropped rather than migrated.
 // Mixes exist only on the phone: any later schema change needs a real Migration. The exported schemas are in app/schemas;
 // a migration's SQL must produce exactly what the new version's JSON there describes.
 @Database(
     entities = [Playlist::class, Track::class, PlaylistTrack::class, TrackLink::class, Mix::class, MixItem::class, PlayEvent::class],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 abstract class MixtapeDb : RoomDatabase() {
@@ -376,7 +386,7 @@ abstract class MixtapeDb : RoomDatabase() {
         fun get(context: Context): MixtapeDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, MixtapeDb::class.java, "mixtape.db")
                 .fallbackToDestructiveMigrationFrom(true, 1)
-                .addMigrations(MIGRATION_2_3)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
                 .build().also { instance = it }
         }
     }
